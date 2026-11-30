@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""System-wide push-to-talk dictation through the ChatGPT subscription.
+
+Records 16 kHz mono WAV with pw-record, transcribes it with the Codex OAuth
+credential at chatgpt.com/backend-api/transcribe, and pastes the transcript
+into the focused window with wl-copy + wtype.
+
+Invoke with no arguments to toggle recording. `--transcribe FILE` prints a
+transcript for testing. `--cancel` discards an active recording.
+"""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib import error, request
+
+TRANSCRIBE_URL = "https://chatgpt.com/backend-api/transcribe"
+TOKEN_URL = "https://auth.openai.com/oauth/token"
+DEFAULT_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+MAX_RECORDING_SECONDS = 300
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "chatgpt-dictate"
+EQ_SCRIPT = Path(__file__).with_name("chatgpt-dictate-eq")
+METER = RUNTIME / "meter"
+
+
+class DictationError(Exception):
+    pass
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def error_kind(message: str) -> str:
+    text = message.lower()
+    if "login" in text or "sign in" in text or "codex" in text:
+        return "auth"
+    if "reach" in text or "network" in text:
+        return "network"
+    if "too short" in text:
+        return "empty"
+    return "failed"
+
+
+def auth_path() -> Path:
+    codex_home = os.environ.get("T3CODE_VOICE_CODEX_HOME") or os.environ.get("CODEX_HOME")
+    base = Path(codex_home).expanduser() if codex_home else Path.home() / ".codex"
+    return base / "auth.json"
+
+
+def jwt_payload(token: str) -> dict:
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        value = json.loads(base64.urlsafe_b64decode(payload))
+        return value if isinstance(value, dict) else {}
+    except Exception:
+        return {}
+
+
+def token_expiry(token: str) -> float:
+    value = jwt_payload(token).get("exp")
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def atomic_write(path: Path, text: str, mode: int) -> None:
+    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    temp.write_text(text)
+    os.chmod(temp, mode)
+    temp.replace(path)
+
+
+def load_auth() -> tuple[Path, dict]:
+    path = auth_path()
+    try:
+        auth = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise DictationError("Codex login not found. Sign in with ChatGPT in Codex.")
+    except (OSError, json.JSONDecodeError):
+        raise DictationError("Could not read the Codex login.")
+    tokens = auth.get("tokens") if isinstance(auth, dict) else None
+    if auth.get("auth_mode") != "chatgpt" or not isinstance(tokens, dict):
+        raise DictationError("Codex is not signed in with ChatGPT.")
+    if not isinstance(tokens.get("access_token"), str) or not isinstance(
+        tokens.get("account_id"), str
+    ):
+        raise DictationError("The Codex login is incomplete. Sign in again.")
+    return path, auth
+
+
+def refresh_auth(path: Path, auth: dict) -> dict:
+    lock_path = path.with_name(f"{path.name}.dictate.lock")
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            auth = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            raise DictationError("Could not read the Codex login.")
+        tokens = auth.get("tokens") or {}
+        access = tokens.get("access_token")
+        if isinstance(access, str) and token_expiry(access) > time.time() + 60:
+            return auth
+        refresh_token = tokens.get("refresh_token")
+        if not isinstance(refresh_token, str):
+            raise DictationError("The Codex login expired. Sign in with ChatGPT in Codex.")
+        audience = jwt_payload(tokens.get("id_token") if isinstance(tokens.get("id_token"), str) else "")
+        client_id = next(
+            (entry for entry in audience.get("aud", []) if isinstance(entry, str)),
+            DEFAULT_CLIENT_ID,
+        )
+        payload = json.dumps(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            }
+        ).encode()
+        req = request.Request(
+            TOKEN_URL,
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with request.urlopen(req, timeout=30) as response:
+                refreshed = json.loads(response.read())
+        except error.HTTPError:
+            raise DictationError("The Codex login expired. Sign in with ChatGPT in Codex.")
+        except error.URLError:
+            raise DictationError("Could not reach the ChatGPT login service.")
+        access = refreshed.get("access_token")
+        if not isinstance(access, str):
+            raise DictationError("The ChatGPT login refresh failed. Sign in again.")
+        tokens["access_token"] = access
+        for field in ("refresh_token", "id_token"):
+            value = refreshed.get(field)
+            if isinstance(value, str):
+                tokens[field] = value
+        auth["tokens"] = tokens
+        auth["last_refresh"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        atomic_write(path, json.dumps(auth, indent=2) + "\n", 0o600)
+        return auth
+
+
+def multipart(fields: list[tuple[str, str]], file_path: Path) -> tuple[str, bytes]:
+    boundary = f"----chatgpt-dictate-{uuid.uuid4().hex}"
+    body = bytearray()
+    for name, value in fields:
+        body += (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n"
+        ).encode()
+    body += (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+        f'filename="dictation.wav"\r\nContent-Type: audio/wav\r\n\r\n'
+    ).encode()
+    body += file_path.read_bytes()
+    body += f"\r\n--{boundary}--\r\n".encode()
+    return boundary, bytes(body)
+
+
+def transcribe(path: Path) -> str:
+    if not path.exists() or path.stat().st_size < 4096:
+        raise DictationError("Recording too short.")
+    auth_file, auth = load_auth()
+    tokens = auth["tokens"]
+    access = tokens["access_token"]
+    if token_expiry(access) <= time.time() + 60 and tokens.get("refresh_token"):
+        auth = refresh_auth(auth_file, auth)
+        tokens = auth["tokens"]
+    boundary, body = multipart([], path)
+    headers = {
+        "Authorization": f"Bearer {tokens['access_token']}",
+        "chatgpt-account-id": tokens["account_id"],
+        "originator": "Codex Desktop",
+        "User-Agent": "T3Code",
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Accept": "application/json",
+    }
+
+    def post() -> dict:
+        req = request.Request(TRANSCRIBE_URL, data=body, headers=headers)
+        try:
+            with request.urlopen(req, timeout=120) as response:
+                return json.loads(response.read())
+        except error.HTTPError as failure:
+            if failure.code in (401, 403):
+                raise
+            raise DictationError(f"ChatGPT transcription failed (HTTP {failure.code}).")
+        except error.URLError:
+            raise DictationError("Could not reach ChatGPT.")
+
+    try:
+        result = post()
+    except error.HTTPError as failure:
+        if failure.code not in (401, 403) or not tokens.get("refresh_token"):
+            raise DictationError(f"ChatGPT rejected the login (HTTP {failure.code}).")
+        auth = refresh_auth(auth_file, auth)
+        tokens = auth["tokens"]
+        headers["Authorization"] = f"Bearer {tokens['access_token']}"
+        headers["chatgpt-account-id"] = tokens["account_id"]
+        try:
+            result = post()
+        except error.HTTPError as retry_failure:
+            raise DictationError(f"ChatGPT rejected the login (HTTP {retry_failure.code}).")
+    text = result.get("text") if isinstance(result, dict) else None
+    if not isinstance(text, str):
+        raise DictationError("ChatGPT returned no transcript.")
+    return text
+
+
+def focused_app() -> str:
+    try:
+        output = subprocess.check_output(
+            ["niri", "msg", "-j", "focused-window"],
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        data = json.loads(output)
+        return str(data.get("app_id") or "")
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return ""
+
+
+def focused_window_id() -> int | None:
+    try:
+        output = subprocess.check_output(
+            ["niri", "msg", "-j", "focused-window"],
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        value = json.loads(output).get("id")
+        return int(value) if isinstance(value, int) else None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def focus_window(window_id: object) -> None:
+    if not isinstance(window_id, int):
+        return
+    try:
+        subprocess.run(
+            ["niri", "msg", "action", "focus-window", "--id", str(window_id)],
+            check=False,
+            timeout=2,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.12)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def paste(text: str) -> None:
+    app = focused_app()
+    try:
+        (RUNTIME / "last-paste").write_text(f"{app or 'unknown'}\n")
+    except OSError:
+        pass
+    if shutil.which("wl-copy"):
+        subprocess.run(["wl-copy"], input=text.encode(), check=False, timeout=5)
+        subprocess.run(["wl-copy", "--primary"], input=text.encode(), check=False, timeout=5)
+    time.sleep(0.15)
+    if not shutil.which("wtype"):
+        raise DictationError("Install wtype so the transcript can be inserted.")
+    terminal = any(
+        name in app.lower()
+        for name in ("term", "ghostty", "kitty", "alacritty", "foot", "konsole", "wezterm")
+    )
+    keys = (
+        ["-M", "shift", "-k", "Insert", "-m", "shift"]
+        if terminal
+        else ["-M", "ctrl", "-k", "v", "-m", "ctrl"]
+    )
+    result = subprocess.run(["wtype", *keys], check=False, timeout=10)
+    if result.returncode != 0:
+        subprocess.run(["wtype", text], check=False, timeout=30)
+
+
+def prepare_runtime() -> None:
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(RUNTIME, 0o700)
+    except OSError:
+        pass
+
+
+def state_path() -> Path:
+    return RUNTIME / "state.json"
+
+
+def read_state() -> dict | None:
+    try:
+        value = json.loads(state_path().read_text())
+        return value if isinstance(value, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def write_meter(text: str) -> None:
+    try:
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+        METER.write_text(text + "\n")
+        os.chmod(METER, 0o600)
+    except OSError:
+        pass
+
+
+def stop_overlay(state: dict) -> None:
+    write_meter("idle")
+    pid = state.get("eq_pid")
+    if isinstance(pid, int):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def start() -> None:
+    if not shutil.which("pw-record"):
+        raise DictationError("pw-record is missing.")
+    prepare_runtime()
+    focus_id = focused_window_id()
+    wav = RUNTIME / "rec.wav"
+    wav.unlink(missing_ok=True)
+    log = open(RUNTIME / "record.log", "wb")
+    process = subprocess.Popen(
+        [
+            "timeout",
+            str(MAX_RECORDING_SECONDS),
+            "pw-record",
+            "--rate",
+            "16000",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            str(wav),
+        ],
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
+    )
+    log.close()
+    time.sleep(0.3)
+    if process.poll() is not None:
+        raise DictationError("Could not start recording. Check the microphone.")
+    write_meter(f"recording 0.000 {int(time.time() * 1000)}")
+    overlay = None
+    if EQ_SCRIPT.exists():
+        try:
+            overlay = subprocess.Popen(
+                [str(EQ_SCRIPT), str(wav)],
+                stdout=subprocess.DEVNULL,
+                stderr=open(RUNTIME / "eq.log", "wb"),
+                start_new_session=True,
+            )
+        except OSError:
+            overlay = None
+    atomic_write(
+        state_path(),
+        json.dumps(
+            {
+                "pid": process.pid,
+                "wav": str(wav),
+                "started": time.time(),
+                "eq_pid": overlay.pid if overlay else None,
+                "focus_id": focus_id,
+            }
+        ),
+        0o600,
+    )
+
+
+def stop(state: dict) -> None:
+    stop_overlay(state)
+    try:
+        pid = int(state["pid"])
+    except (KeyError, TypeError, ValueError):
+        state_path().unlink(missing_ok=True)
+        return
+    if pid_alive(pid):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        for _ in range(60):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.05)
+    state_path().unlink(missing_ok=True)
+    wav = Path(str(state.get("wav") or RUNTIME / "rec.wav"))
+    started = state.get("started")
+    if isinstance(started, (int, float)) and time.time() - started > MAX_RECORDING_SECONDS + 60:
+        wav.unlink(missing_ok=True)
+        write_meter("idle")
+        return
+    write_meter(f"transcribing {now_ms()}")
+    try:
+        try:
+            text = transcribe(wav)
+        finally:
+            wav.unlink(missing_ok=True)
+    except DictationError as failure:
+        write_meter(f"error {error_kind(str(failure))} {now_ms()}")
+        return
+    if not text.strip():
+        write_meter(f"empty {now_ms()}")
+        return
+    focus_window(state.get("focus_id"))
+    try:
+        paste(text.strip())
+    except DictationError:
+        write_meter(f"error paste {now_ms()}")
+        return
+    write_meter(f"done {now_ms()}")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if len(argv) >= 2 and argv[1] == "--cancel":
+        state = read_state()
+        if state:
+            stop_overlay(state)
+            try:
+                os.killpg(int(state["pid"]), signal.SIGTERM)
+            except (KeyError, TypeError, ValueError, ProcessLookupError):
+                pass
+            Path(str(state.get("wav") or "")).unlink(missing_ok=True)
+            state_path().unlink(missing_ok=True)
+        return 0
+    try:
+        if len(argv) >= 3 and argv[1] == "--transcribe":
+            print(transcribe(Path(argv[2])))
+            return 0
+        if len(argv) >= 3 and argv[1] == "--paste":
+            paste(argv[2])
+            return 0
+        prepare_runtime()
+        with open(RUNTIME / "toggle.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = read_state()
+            if state:
+                stop(state)
+            else:
+                start()
+        return 0
+    except DictationError as failure:
+        write_meter(f"error {error_kind(str(failure))} {now_ms()}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

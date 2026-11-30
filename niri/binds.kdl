@@ -1,0 +1,2 @@
+// Add inside the `binds { }` block of ~/.config/niri/config.kdl
+Mod+Alt+O hotkey-overlay-title="Dictate (ChatGPT)" { spawn "chatgpt-dictate"; }

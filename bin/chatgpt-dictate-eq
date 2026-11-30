@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Write the live input level of a growing WAV file for the DMS equalizer.
+
+Runs headless: chatgpt-dictate starts it with the recording path and kills it
+when recording stops. The DMS shell widget reads the meter file.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+
+SAMPLE_WINDOW = 8192
+METER = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "chatgpt-dictate" / "meter"
+
+
+def write_meter(text: str) -> None:
+    try:
+        METER.parent.mkdir(parents=True, exist_ok=True)
+        METER.write_text(text)
+        os.chmod(METER, 0o600)
+    except OSError:
+        pass
+
+
+def read_level(path: Path) -> float:
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size <= 44:
+                return 0.0
+            start = max(44, size - SAMPLE_WINDOW)
+            handle.seek(start)
+            data = handle.read(size - start)
+    except OSError:
+        return 0.0
+    if len(data) % 2:
+        data = data[:-1]
+    count = len(data) // 2
+    if count == 0:
+        return 0.0
+    samples = struct.unpack(f"<{count}h", data)
+    rms = math.sqrt(sum(sample * sample for sample in samples) / count) / 32768.0
+    return min(1.0, rms * 9.0)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("usage: chatgpt-dictate-eq WAV", file=sys.stderr)
+        return 2
+    wav = Path(argv[1])
+    missing_since: float | None = None
+    while True:
+        if wav.exists():
+            missing_since = None
+            level = read_level(wav)
+            write_meter(f"recording {level:.3f} {int(time.time() * 1000)}\n")
+        elif missing_since is None:
+            missing_since = time.monotonic()
+        elif time.monotonic() - missing_since > 1.5:
+            break
+        time.sleep(0.05)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

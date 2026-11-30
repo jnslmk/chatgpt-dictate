@@ -1,0 +1,11 @@
+{
+  "id": "chatgptDictation",
+  "name": "ChatGPT Dictation",
+  "description": "Live equalizer while ChatGPT dictation is recording",
+  "version": "1.0.0",
+  "author": "Self-hosted",
+  "icon": "graphic_eq",
+  "type": "widget",
+  "component": "./ChatGPTDictationWidget.qml",
+  "permissions": []
+}
